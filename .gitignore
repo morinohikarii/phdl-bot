@@ -1,0 +1,17 @@
+token.txt
+cookies.txt
+api.env
+api_base.txt
+max_mb.txt
+allowed.txt
+user_lang.json
+pending.json
+users.json
+channels.json
+bot.pid
+bot.log
+dl/
+__pycache__/
+tgapi/
+*.zip
+.env
