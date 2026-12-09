@@ -19,6 +19,7 @@ Telegram bot that downloads PornHub videos: send a link, pick a quality with its
 - **Admin panel (inline buttons):** in `/start`, only the admin sees the "🛠 Admin panel" button: send a broadcast, manage forced-join channels, view user stats.
 - **Broadcast (ads):** `/broadcast` — send ad text or a photo + preview + confirm → sent to all users; users who blocked the bot are removed from the list.
 - **Progress animation:** while downloading, a spinner + progress bar + percent + size updates every few seconds; while uploading, a spinner spins.
+- **Donate button:** in `/start`, every user sees a "💝 Donate" button showing the TRON and TON donation addresses as tappable code blocks (`/donate` also works).
 - **Up to 2 GB uploads** with a local Bot API server (Telegram's Bot API limit is 50 MB).
 
 ### Quick install on a fresh server
@@ -125,6 +126,7 @@ If this bot is useful to you, you can support it:
 - **پنل ادمین (دکمه‌ی شیشه‌ای):** در `/start` فقط ادمین دکمه‌ی «🛠 پنل ادمین» رو می‌بینه: ارسال پیام همگانی، مدیریت کانال‌های جوین، آمار کاربران.
 - **ارسال همگانی (تبلیغات):** `/broadcast` — متن یا عکس تبلیغ + پیش‌نمایش + تأیید → ارسال به همه‌ی کاربران؛ بلاک‌کننده‌ها از لیست حذف می‌شن.
 - **انیمیشن پیشرفت:** موقع دانلود اسپینر + نوار پیشرفت + درصد + حجم؛ موقع ارسال هم اسپینر می‌چرخه.
+- **دکمه‌ی دونیت:** در `/start` همه‌ی کاربرها دکمه‌ی «💝 دونیت» رو می‌بینن که آدرس‌های دونیت ترون و تون رو به‌صورت کپی‌شدنی نشون می‌ده (`/donate` هم کار می‌کنه).
 - **سقف ارسال تا ۲ گیگ** با سرور لوکال Bot API (پیش‌فرض Bot API تلگرام ۵۰ مگه).
 
 ### نصب سریع روی سرور تازه
