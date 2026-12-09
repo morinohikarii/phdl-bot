@@ -55,6 +55,11 @@ REQUIRED_CHANNEL = "@TunnelifyChannel"
 # Admin-only broadcast (/broadcast, /stats): Mori's Telegram numeric id.
 ADMIN_IDS = {6701688113}
 
+# Donation addresses (public — shown in /start via the Donate button
+# and in the GitHub README).
+DONATE_TRON = "TFpP1DWfTKLVjNRLkz8hQGaNUp7XRPuk9g"
+DONATE_TON = "UQAvj384oQ59SNXKJcS204zKLzqle-n4W5sWbmZ7Ujsm1XC1"
+
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/120.0 Safari/537.36")
 
@@ -131,6 +136,8 @@ STRINGS = {
  "addch_bad_username": "❌ یوزرنیم درست نیست — با @ شروع می‌شه، مثل @mychannel",
  "addch_bad_goal": "❌ عدد درست بفرست (مثلاً 500 یا 0).",
  "delch_btn": "❌ حذف {ch}",
+ "donate_btn": "💝 دونیت",
+ "donate_text": "💝 دونیت\n\nاگه ربات به کارت اومد، می‌تونی با ترون یا تون حمایتش کنی — روی آدرس بزن تا کپی بشه:\n\n<b>ترون (TRX / USDT-TRC20):</b>\n<code>{tron}</code>\n\n<b>تون (TON):</b>\n<code>{ton}</code>",
 },
 "en": {
  "start": "👋 Send me a PornHub video link; I'll show you the qualities with their sizes and download the one you pick.\n\n📦 Send limit: {cap}\n⚠️ Some videos (login/age verification required) may not download.",
@@ -201,6 +208,8 @@ STRINGS = {
  "addch_bad_username": "❌ Bad username — it starts with @, e.g. @mychannel",
  "addch_bad_goal": "❌ Send a valid number (e.g. 500 or 0).",
  "delch_btn": "❌ Remove {ch}",
+ "donate_btn": "💝 Donate",
+ "donate_text": "💝 Donate\n\nIf this bot is useful to you, you can support it with TRON or TON — tap an address to copy it:\n\n<b>TRON (TRX / USDT-TRC20):</b>\n<code>{tron}</code>\n\n<b>TON:</b>\n<code>{ton}</code>",
 },
 "ru": {
  "start": "👋 Пришли мне ссылку на видео PornHub — я покажу качества с размерами, а ты выберешь нужное.\n\n📦 Лимит отправки: {cap}\n⚠️ Некоторые видео (нужен вход/подтверждение возраста) могут не скачиваться.",
@@ -271,6 +280,8 @@ STRINGS = {
  "addch_bad_username": "❌ Неверное имя — оно начинается с @, например @mychannel",
  "addch_bad_goal": "❌ Пришли правильное число (например, 500 или 0).",
  "delch_btn": "❌ Удалить {ch}",
+ "donate_btn": "💝 Донат",
+ "donate_text": "💝 Донат\n\nЕсли бот тебе полезен, можешь поддержать его через TRON или TON — нажми на адрес, чтобы скопировать:\n\n<b>TRON (TRX / USDT-TRC20):</b>\n<code>{tron}</code>\n\n<b>TON:</b>\n<code>{ton}</code>",
 },
 "zh": {
  "start": "👋 把 PornHub 视频链接发给我，我会列出清晰度和大小，你选一个我就下载发给你。\n\n📦 发送上限：{cap}\n⚠️ 部分视频（需要登录/年龄验证）可能无法下载。",
@@ -341,6 +352,8 @@ STRINGS = {
  "addch_bad_username": "❌ 用户名不对 — 以 @ 开头，例如 @mychannel",
  "addch_bad_goal": "❌ 请发送有效数字（例如 500 或 0）。",
  "delch_btn": "❌ 移除 {ch}",
+ "donate_btn": "💝 打赏",
+ "donate_text": "💝 打赏\n\n如果这个机器人对你有用，可以用 TRON 或 TON 支持它 — 点击地址即可复制：\n\n<b>TRON（TRX / USDT-TRC20）：</b>\n<code>{tron}</code>\n\n<b>TON：</b>\n<code>{ton}</code>",
 },
 }
 
@@ -531,12 +544,15 @@ def api_json(method, params=None, timeout=60):
         return json.load(r)
 
 
-def send_message(chat_id, text, reply_to=None, reply_markup=None):
+def send_message(chat_id, text, reply_to=None, reply_markup=None,
+                 parse_mode=None):
     params = {"chat_id": chat_id, "text": text}
     if reply_to:
         params["reply_to_message_id"] = reply_to
     if reply_markup:
         params["reply_markup"] = reply_markup
+    if parse_mode:
+        params["parse_mode"] = parse_mode
     try:
         return api_json("sendMessage", params)
     except Exception as e:
@@ -557,10 +573,13 @@ def send_photo(chat_id, photo, caption=None, reply_markup=None):
         return None
 
 
-def edit_message(chat_id, message_id, text, reply_markup=None):
+def edit_message(chat_id, message_id, text, reply_markup=None,
+                 parse_mode=None):
     params = {"chat_id": chat_id, "message_id": message_id, "text": text}
     if reply_markup:
         params["reply_markup"] = reply_markup
+    if parse_mode:
+        params["parse_mode"] = parse_mode
     try:
         api_json("editMessageText", params)
     except Exception as e:
@@ -1060,11 +1079,21 @@ def lang_keyboard():
 
 
 def start_keyboard(lang, is_admin=False):
-    rows = [[{"text": t("lang_btn", lang), "callback_data": "lang:pick"}]]
+    rows = [[{"text": t("lang_btn", lang), "callback_data": "lang:pick"}],
+            [{"text": t("donate_btn", lang), "callback_data": "donate"}]]
     if is_admin:
         rows.append([{"text": t("admin_panel_btn", lang),
                       "callback_data": "admin:panel"}])
     return {"inline_keyboard": rows}
+
+
+def donate_keyboard(lang):
+    return {"inline_keyboard": [[
+        {"text": t("back_btn", lang), "callback_data": "home"}]]}
+
+
+def donate_text(lang):
+    return t("donate_text", lang, tron=DONATE_TRON, ton=DONATE_TON)
 
 
 def admin_panel_keyboard(lang):
@@ -1172,6 +1201,12 @@ def handle_message(msg):
     text = msg.get("text") or ""
     if ALLOWED and user_id not in ALLOWED:
         send_message(chat_id, t("private", lang))
+        return
+    if text.startswith("/donate"):
+        if not ensure_joined(chat_id, user_id, lang):
+            return
+        register_user(user_id, lang)
+        send_message(chat_id, donate_text(lang), parse_mode="HTML")
         return
     if text.startswith("/broadcast"):
         if user_id not in ADMIN_IDS:
@@ -1377,6 +1412,21 @@ def handle_callback(query):
                          t("joined_ok", lang))
         else:
             answer_callback(query["id"], t("not_joined", lang))
+        return
+    if data == "donate":
+        answer_callback(query["id"])
+        edit_message(chat_id, query["message"]["message_id"],
+                     donate_text(lang),
+                     reply_markup=donate_keyboard(lang),
+                     parse_mode="HTML")
+        return
+    if data == "home":
+        cap = human_size(MAX_BYTES, lang).replace("~", "")
+        answer_callback(query["id"])
+        edit_message(chat_id, query["message"]["message_id"],
+                     t("start", lang, cap=cap),
+                     reply_markup=start_keyboard(
+                         lang, is_admin=user_id in ADMIN_IDS))
         return
     if data == "admin:panel":
         if user_id not in ADMIN_IDS:
