@@ -101,6 +101,13 @@ enzonic-deploy/   # ready package for Enzonic
 - After a server restart (Altare console), restart the local Bot API server first, then the bot, both manually.
 - `ADMIN_IDS` and the default channel are at the top of `bot.py`; change them for your own use.
 
+### Donate
+
+If this bot is useful to you, you can support it:
+
+- **TRON (TRX / USDT-TRC20):** `TFpP1DWfTKLVjNRLkz8hQGaNUp7XRPuk9g`
+- **TON:** `UQAvj384oQ59SNXKJcS204zKLzqle-n4W5sWbmZ7Ujsm1XC1`
+
 ---
 
 <a id="persian"></a>
@@ -199,3 +206,10 @@ enzonic-deploy/   # نسخه‌ی آماده برای Enzonic
 - ری‌استارت امن فقط با pidfile: `kill $(cat bot.pid)` — هرگز `pkill -f` نزن (خودِ دستور SSH رو هم می‌کشه).
 - بعد از ری‌استارت سرور (کنسول Altare)، سرور لوکال Bot API و بعد ربات باید دستی دوباره استارت بشن.
 - `ADMIN_IDS` و کانال پیش‌فرض در بالای `bot.py` هستن؛ برای استفاده‌ی خودت عوضشون کن.
+
+### دونیت
+
+اگه این ربات به کارت اومد، می‌تونی حمایتش کنی:
+
+- **ترون (TRX / USDT-TRC20):** `TFpP1DWfTKLVjNRLkz8hQGaNUp7XRPuk9g`
+- **تون (TON):** `UQAvj384oQ59SNXKJcS204zKLzqle-n4W5sWbmZ7Ujsm1XC1`
