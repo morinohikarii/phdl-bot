@@ -37,8 +37,10 @@ bot.send_message = lambda chat_id, text, reply_to=None, reply_markup=None, \
     parse_mode=None: SENT.append((chat_id, text, reply_markup)) or \
     {"ok": True, "result": {"message_id": 1}}
 bot.edit_message = lambda chat_id, mid, text, reply_markup=None, \
-    parse_mode=None: EDITS.append((chat_id, text, reply_markup))
+    parse_mode=None, allow_caption=False: EDITS.append((chat_id, text, reply_markup))
 bot.answer_callback = lambda cid, text=None: None
+DELETED = []
+bot.delete_message = lambda chat_id, mid: DELETED.append((chat_id, mid)) or True
 MEMBER = {"v": True}
 bot.is_member = lambda user_id: MEMBER["v"]
 
@@ -52,7 +54,8 @@ def check(name, cond):
 
 
 def msg(text, uid=USER, lang_code=None):
-    m = {"chat": {"id": uid}, "from": {"id": uid}, "text": text}
+    m = {"message_id": 42, "chat": {"id": uid},
+         "from": {"id": uid}, "text": text}
     if lang_code:
         m["from"]["language_code"] = lang_code
     return m
@@ -74,7 +77,7 @@ for lang in ("fa", "en", "ru", "zh"):
           kb["resize_keyboard"] is True and kb["is_persistent"] is True
           and [len(r) for r in kb["keyboard"]] == [1]
           and kb["keyboard"][0][0] ==
-          {"text": bot.STRINGS[lang]["rk_download"]})
+          {"text": bot.STRINGS[lang]["rk_download"], "style": "primary"})
     check(f"download_prompt present ({lang})",
           bool(bot.STRINGS[lang].get("download_prompt")))
 check("is_download_label matches all 4, rejects others",
@@ -94,8 +97,10 @@ check("/start then prompt with persistent bottom button",
       and SENT[1][1] == bot.t("download_prompt", "fa"))
 
 # --- button press: prompt, stale-language label, gate --------------
-SENT.clear()
+SENT.clear(); DELETED.clear()
 bot.handle_message(msg("📥 دانلود ویدیو"))
+check("press deletes the user's button text",
+      DELETED == [(USER, 42)])
 check("press (fa) prompts for a link + refreshes button",
       len(SENT) == 1 and SENT[0][1] == bot.t("download_prompt", "fa")
       and SENT[0][2] == bot.reply_keyboard("fa"))
