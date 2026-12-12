@@ -475,8 +475,10 @@ def register_user(user_id, lang):
 
 # Admin broadcast draft (in memory only): {admin_id: {"photo": file_id|None, "caption": str, "text": str}}
 BROADCAST_DRAFT = {}
-# Admin ids waiting to send the broadcast content.
-BROADCAST_WAIT = set()
+# Admins waiting to send the broadcast content:
+# {admin_id: (chat_id, panel_message_id) or None} — the panel message
+# is edited into the preview; None (typed /broadcast) sends fresh.
+BROADCAST_WAIT = {}
 
 
 def save_user_langs():
@@ -543,13 +545,69 @@ def save_pending():
 PENDING.update(load_pending())
 
 
-def api_json(method, params=None, timeout=60):
+class ApiError(Exception):
+    """Telegram Bot API error with its description (e.g. for
+    'message is not modified' handling)."""
+
+    def __init__(self, description, error_code=None):
+        super().__init__(description)
+        self.description = description or ""
+        self.error_code = error_code
+
+
+def _has_style(obj):
+    if isinstance(obj, dict):
+        return "style" in obj or any(_has_style(v) for v in obj.values())
+    if isinstance(obj, list):
+        return any(_has_style(v) for v in obj)
+    return False
+
+
+def _strip_style(obj):
+    if isinstance(obj, dict):
+        return {k: _strip_style(v) for k, v in obj.items() if k != "style"}
+    if isinstance(obj, list):
+        return [_strip_style(v) for v in obj]
+    return obj
+
+
+def api_json(method, params=None, timeout=60, _style_retry=True):
+    """Call the Bot API; raise ApiError on a Telegram error reply.
+
+    Coloured buttons (`style`, Bot API 9.4+) are stripped and the
+    call retried once if the server rejects the request with a 400,
+    so an old Bot API server degrades to plain buttons instead of
+    breaking the message.
+    """
     data = json.dumps(params or {}).encode()
     req = urllib.request.Request(
         f"{API}/{method}", data=data,
         headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return json.load(r)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            body = json.load(r)
+    except urllib.error.HTTPError as e:
+        try:
+            body = json.load(e)
+        except Exception:
+            body = {}
+        desc = body.get("description") or f"HTTP {e.code}"
+        if _style_retry and e.code == 400 and _has_style(params):
+            print(f"{method} rejected ({desc}); retrying without "
+                  f"button style", flush=True)
+            return api_json(method, _strip_style(params), timeout,
+                            _style_retry=False)
+        raise ApiError(desc, body.get("error_code") or e.code)
+    if isinstance(body, dict) and body.get("ok") is False:
+        desc = body.get("description") or "Bot API error"
+        if _style_retry and body.get("error_code") == 400 \
+                and _has_style(params):
+            print(f"{method} rejected ({desc}); retrying without "
+                  f"button style", flush=True)
+            return api_json(method, _strip_style(params), timeout,
+                            _style_retry=False)
+        raise ApiError(desc, body.get("error_code"))
+    return body
 
 
 def send_message(chat_id, text, reply_to=None, reply_markup=None,
@@ -581,8 +639,22 @@ def send_photo(chat_id, photo, caption=None, reply_markup=None):
         return None
 
 
+# Explicit empty keyboard: clears the inline buttons on edit (omitting
+# reply_markup is not relied on to remove them).
+CLEAR_KB = {"inline_keyboard": []}
+
+
 def edit_message(chat_id, message_id, text, reply_markup=None,
-                 parse_mode=None):
+                 parse_mode=None, allow_caption=False):
+    """Edit a message in place. Returns True when the message now
+    shows `text` (including 'message is not modified'), False when it
+    cannot be edited (deleted / too old / not ours). Never raises.
+
+    allow_caption: fall back to editMessageCaption for photo messages
+    (the broadcast preview), which have no text to edit.
+    """
+    if not message_id:
+        return False
     params = {"chat_id": chat_id, "message_id": message_id, "text": text}
     if reply_markup:
         params["reply_markup"] = reply_markup
@@ -590,8 +662,61 @@ def edit_message(chat_id, message_id, text, reply_markup=None,
         params["parse_mode"] = parse_mode
     try:
         api_json("editMessageText", params)
+        return True
+    except ApiError as e:
+        if "message is not modified" in e.description:
+            return True
+        if allow_caption:
+            cap = {"chat_id": chat_id, "message_id": message_id,
+                   "caption": text[:1024]}
+            if reply_markup:
+                cap["reply_markup"] = reply_markup
+            if parse_mode:
+                cap["parse_mode"] = parse_mode
+            try:
+                api_json("editMessageCaption", cap)
+                return True
+            except ApiError as e2:
+                if "message is not modified" in e2.description:
+                    return True
+                print(f"editMessageCaption failed: {e2}", flush=True)
+            except Exception as e2:
+                print(f"editMessageCaption failed: {e2}", flush=True)
+        print(f"editMessageText failed: {e}", flush=True)
+        return False
     except Exception as e:
         print(f"editMessageText failed: {e}", flush=True)
+        return False
+
+
+def edit_or_send(chat_id, message_id, text, reply_markup=None,
+                 parse_mode=None, allow_caption=False):
+    """Callback navigation: edit the existing message; only when it
+    cannot be edited (deleted/too old) send a fresh one instead.
+    Returns the message_id that now carries `text` (or None)."""
+    if message_id and edit_message(
+            chat_id, message_id, text, reply_markup=reply_markup,
+            parse_mode=parse_mode,
+            allow_caption=allow_caption) is not False:
+        return message_id
+    sent = send_message(chat_id, text, reply_markup=reply_markup,
+                        parse_mode=parse_mode)
+    if sent and sent.get("result"):
+        return sent["result"].get("message_id")
+    return None
+
+
+def delete_message(chat_id, message_id):
+    """Best-effort delete; failure (too old, already gone) is fine."""
+    if not message_id:
+        return False
+    try:
+        api_json("deleteMessage",
+                 {"chat_id": chat_id, "message_id": message_id})
+        return True
+    except Exception as e:
+        print(f"deleteMessage failed (ignored): {e}", flush=True)
+        return False
 
 
 def answer_callback(callback_query_id, text=None):
@@ -660,10 +785,10 @@ def is_member(user_id):
 
 
 def join_keyboard(lang):
-    rows = [[{"text": t("join_btn", lang, ch=ch),
+    rows = [[{"text": t("join_btn", lang, ch=ch), "style": "primary",
               "url": f"https://t.me/{ch.lstrip('@')}"}]
             for ch in CHANNELS]
-    rows.append([{"text": t("checkjoin_btn", lang),
+    rows.append([{"text": t("checkjoin_btn", lang), "style": "success",
                   "callback_data": "checkjoin"}])
     return {"inline_keyboard": rows}
 
@@ -969,7 +1094,8 @@ def send_video_animated(chat_id, status_id, path, caption, lang):
         if th.is_alive() and status_id:
             edit_message(chat_id, status_id,
                          t("uploading", lang,
-                           spin=SPINNER[i % len(SPINNER)]))
+                           spin=SPINNER[i % len(SPINNER)]),
+                         reply_markup=CLEAR_KB)
             i += 1
     if "err" in result:
         raise result["err"]
@@ -1018,18 +1144,19 @@ def send_downloaded(chat_id, status_id, url, fmt, title, height_label,
         height = int(height_label.rstrip("p"))
     except ValueError:
         height = 0
+    status_text = None
     if height:
         fmt, got_height = resolve_format(url, height, fmt)
         if got_height != height:
             height_label = f"{got_height}p"
-            if status_id:
-                edit_message(
-                    chat_id, status_id,
-                    t("fallback", lang, want=height, got=height_label,
-                      title=title))
-    if status_id:
-        edit_message(chat_id, status_id,
-                     t("downloading", lang, h=height_label, title=title))
+            status_text = t("fallback", lang, want=height,
+                            got=height_label, title=title)
+    if status_text is None:
+        status_text = t("downloading", lang, h=height_label, title=title)
+    # Quality buttons -> progress, same message. If that message is
+    # gone, a fresh status message takes over for the whole download.
+    status_id = edit_or_send(chat_id, status_id, status_text,
+                             reply_markup=CLEAR_KB)
 
     def _prog(done, total):
         spin = SPINNER[int(time.time()) % len(SPINNER)]
@@ -1042,41 +1169,39 @@ def send_downloaded(chat_id, status_id, url, fmt, title, height_label,
             text = t("downloading_prog_unknown", lang, spin=spin,
                      h=height_label, done=fmt_mb(done))
         if status_id:
-            edit_message(chat_id, status_id, text)
+            # Plain edit (no send fallback): a deleted status message
+            # must not spawn a new message every progress tick.
+            edit_message(chat_id, status_id, text, reply_markup=CLEAR_KB)
 
     if not download(url, fmt, outpath, total_size, _prog):
-        if status_id:
-            edit_message(chat_id, status_id, t("download_fail", lang))
+        edit_or_send(chat_id, status_id, t("download_fail", lang),
+                     reply_markup=CLEAR_KB)
         return False
     if os.path.getsize(outpath) > MAX_BYTES + 1024 * 1024:
         try:
             os.remove(outpath)
         except OSError:
             pass
-        if status_id:
-            edit_message(chat_id, status_id, t("too_big_file", lang))
+        edit_or_send(chat_id, status_id, t("too_big_file", lang),
+                     reply_markup=CLEAR_KB)
         return False
     if status_id:
-        edit_message(chat_id, status_id, t("sending", lang))
+        edit_message(chat_id, status_id, t("sending", lang),
+                     reply_markup=CLEAR_KB)
     try:
         send_video_animated(chat_id, status_id, outpath,
                             f"🎬 {title} ({height_label})", lang)
     except Exception as e:
         print(f"sendVideo failed: {e}", flush=True)
-        if status_id:
-            edit_message(chat_id, status_id, t("send_fail", lang))
+        edit_or_send(chat_id, status_id, t("send_fail", lang),
+                     reply_markup=CLEAR_KB)
         return False
     finally:
         try:
             os.remove(outpath)
         except OSError:
             pass
-    if status_id:
-        try:
-            api_json("deleteMessage",
-                     {"chat_id": chat_id, "message_id": status_id})
-        except Exception:
-            pass
+    delete_message(chat_id, status_id)
     return True
 
 
@@ -1091,6 +1216,7 @@ def start_keyboard(lang, is_admin=False):
             [{"text": t("donate_btn", lang), "callback_data": "donate"}]]
     if is_admin:
         rows.append([{"text": t("admin_panel_btn", lang),
+                      "style": "primary",
                       "callback_data": "admin:panel"}])
     return {"inline_keyboard": rows}
 
@@ -1102,7 +1228,8 @@ def start_keyboard(lang, is_admin=False):
 # on /start and refreshed on language change; later messages never
 # remove it.
 def reply_keyboard(lang):
-    return {"keyboard": [[{"text": t("rk_download", lang)}]],
+    return {"keyboard": [[{"text": t("rk_download", lang),
+                           "style": "primary"}]],
             "resize_keyboard": True, "is_persistent": True}
 
 
@@ -1124,7 +1251,8 @@ def donate_text(lang):
 
 def admin_panel_keyboard(lang):
     return {"inline_keyboard": [
-        [{"text": t("bc_btn", lang), "callback_data": "admin:broadcast"}],
+        [{"text": t("bc_btn", lang), "style": "primary",
+          "callback_data": "admin:broadcast"}],
         [{"text": t("ch_btn", lang), "callback_data": "admin:channels"}],
         [{"text": t("stats_btn", lang), "callback_data": "admin:stats"}]]}
 
@@ -1143,10 +1271,11 @@ def channels_view(lang):
         else:
             lines.append(t("ch_line_perm", lang, ch=ch, count=count_s))
     text = t("ch_list", lang, lines="\n".join(lines) or "—")
-    rows = [[{"text": t("addch_btn", lang),
+    rows = [[{"text": t("addch_btn", lang), "style": "primary",
               "callback_data": "admin:addchannel"}]]
     for ch in CHANNELS:
         rows.append([{"text": t("delch_btn", lang, ch=ch),
+                      "style": "danger",
                       "callback_data": f"admin:del:{ch}"}])
     rows.append([{"text": t("back_btn", lang), "callback_data": "admin:panel"}])
     return text, {"inline_keyboard": rows}
@@ -1180,8 +1309,10 @@ ADDCH_STATE = {}
 
 def broadcast_keyboard(lang):
     return {"inline_keyboard": [
-        [{"text": t("bc_send_btn", lang), "callback_data": "bc:send"}],
-        [{"text": t("bc_cancel_btn", lang), "callback_data": "bc:cancel"}]]}
+        [{"text": t("bc_send_btn", lang), "style": "success",
+          "callback_data": "bc:send"}],
+        [{"text": t("bc_cancel_btn", lang), "style": "danger",
+          "callback_data": "bc:cancel"}]]}
 
 
 def do_broadcast(admin_id, lang):
@@ -1229,9 +1360,12 @@ def handle_message(msg):
         send_message(chat_id, t("private", lang))
         return
     if is_download_label(text):
-        # Bottom-button press: prompt for a link, but the forced-join
-        # gate comes first. Checked before the admin broadcast /
-        # add-channel states so a press is never captured as content.
+        # Bottom-button press: remove the user's button text so the
+        # chat stays clean (best-effort), then prompt for a link —
+        # but the forced-join gate comes first. Checked before the
+        # admin broadcast / add-channel states so a press is never
+        # captured as content.
+        delete_message(chat_id, msg.get("message_id"))
         if not ensure_joined(chat_id, user_id, lang):
             return
         register_user(user_id, lang)
@@ -1248,7 +1382,7 @@ def handle_message(msg):
         if user_id not in ADMIN_IDS:
             send_message(chat_id, t("not_admin", lang))
             return
-        BROADCAST_WAIT.add(user_id)
+        BROADCAST_WAIT[user_id] = None
         send_message(chat_id, t("bc_prompt", lang))
         return
     if text.startswith("/stats"):
@@ -1303,14 +1437,20 @@ def handle_message(msg):
         return
     if user_id in ADDCH_STATE and not text.startswith("/"):
         state = ADDCH_STATE[user_id]
+        panel_id = state.get("message_id")
         if state["step"] == "wait_channel":
             name = text.strip()
             if not name.startswith("@") or len(name) < 2:
-                send_message(chat_id, t("addch_bad_username", lang))
+                state["message_id"] = edit_or_send(
+                    chat_id, panel_id,
+                    t("addch_bad_username", lang) + "\n\n"
+                    + t("addch_prompt", lang), reply_markup=CLEAR_KB)
                 return
             state["ch"] = "@" + name[1:].lower()
             state["step"] = "wait_goal"
-            send_message(chat_id, t("addch_goal_prompt", lang))
+            state["message_id"] = edit_or_send(
+                chat_id, panel_id, t("addch_goal_prompt", lang),
+                reply_markup=CLEAR_KB)
             return
         if state["step"] == "wait_goal":
             try:
@@ -1318,13 +1458,23 @@ def handle_message(msg):
                 if target < 0:
                     raise ValueError
             except ValueError:
-                send_message(chat_id, t("addch_bad_goal", lang))
+                state["message_id"] = edit_or_send(
+                    chat_id, panel_id,
+                    t("addch_bad_goal", lang) + "\n\n"
+                    + t("addch_goal_prompt", lang),
+                    reply_markup=CLEAR_KB)
                 return
             ADDCH_STATE.pop(user_id, None)
-            send_message(chat_id, add_channel(user_id, lang,
-                                              state["ch"], target))
+            edit_or_send(
+                chat_id, panel_id,
+                add_channel(user_id, lang, state["ch"], target),
+                reply_markup={"inline_keyboard": [[
+                    {"text": t("ch_btn", lang),
+                     "callback_data": "admin:channels"}]]})
             return
     if user_id in BROADCAST_WAIT and not text.startswith("/"):
+        panel = BROADCAST_WAIT[user_id]
+        panel_id = panel[1] if panel else None
         photo = msg.get("photo")
         caption = msg.get("caption") or ""
         if photo:
@@ -1335,23 +1485,38 @@ def handle_message(msg):
             if caption:
                 preview += f"\n{caption}"
             n = max(len(USERS) - 1, 0)
-            send_photo(chat_id, file_id,
-                       caption=t("bc_preview", lang, preview=preview, n=n),
-                       reply_markup=broadcast_keyboard(lang))
+            preview_text = t("bc_preview", lang, preview=preview, n=n)
+            edited = False
+            if panel_id:
+                try:
+                    api_json("editMessageMedia", {
+                        "chat_id": chat_id, "message_id": panel_id,
+                        "media": {"type": "photo", "media": file_id,
+                                  "caption": preview_text[:1024]},
+                        "reply_markup": broadcast_keyboard(lang)})
+                    edited = True
+                except Exception as e:
+                    print(f"editMessageMedia failed: {e}", flush=True)
+            if not edited:
+                send_photo(chat_id, file_id, caption=preview_text,
+                           reply_markup=broadcast_keyboard(lang))
         elif text:
             BROADCAST_DRAFT[user_id] = {"photo": None, "caption": "",
                                         "text": text}
             n = max(len(USERS) - 1, 0)
-            send_message(chat_id,
+            edit_or_send(chat_id, panel_id,
                          t("bc_preview", lang, preview=text, n=n),
                          reply_markup=broadcast_keyboard(lang))
         else:
-            send_message(chat_id, t("bc_empty", lang))
+            edit_or_send(chat_id, panel_id,
+                         t("bc_empty", lang) + "\n\n"
+                         + t("bc_prompt", lang),
+                         reply_markup=CLEAR_KB)
             return
-        BROADCAST_WAIT.discard(user_id)
+        BROADCAST_WAIT.pop(user_id, None)
         return
     if text.startswith("/start") or text.startswith("/language"):
-        BROADCAST_WAIT.discard(user_id)
+        BROADCAST_WAIT.pop(user_id, None)
         ADDCH_STATE.pop(user_id, None)
         if not ensure_joined(chat_id, user_id, lang):
             return
@@ -1384,8 +1549,8 @@ def handle_message(msg):
     status_id = status["result"]["message_id"] if status else None
     info = extract_info(url)
     if not info:
-        if status_id:
-            edit_message(chat_id, status_id, t("info_fail", lang))
+        edit_or_send(chat_id, status_id, t("info_fail", lang),
+                     reply_markup=CLEAR_KB)
         return
     title = info.get("title") or "PornHub video"
     duration = info.get("duration") or 0
@@ -1394,8 +1559,8 @@ def handle_message(msg):
     if not options:
         # No combined mp4: offer a merged video+audio fallback (ffmpeg).
         if not shutil.which("ffmpeg"):
-            if status_id:
-                edit_message(chat_id, status_id, t("no_combined", lang))
+            edit_or_send(chat_id, status_id, t("no_combined", lang),
+                         reply_markup=CLEAR_KB)
             return
         fmt = "bv*[height<=720]+ba/b[height<=720]"
         prune_pending()
@@ -1406,16 +1571,19 @@ def handle_message(msg):
                           "size": 0}
         save_pending()
         kb = {"inline_keyboard": [[
-            {"text": t("merged_label", lang),
+            {"text": t("merged_label", lang), "style": "primary",
              "callback_data": f"dl:{token}"}]]}
-        if status_id:
-            edit_message(chat_id, status_id,
-                         t("choose", lang, title=title, mins=mins, secs=secs)
-                         + "\n\n" + t("merged_only", lang),
-                         reply_markup=kb)
+        new_id = edit_or_send(
+            chat_id, status_id,
+            t("choose", lang, title=title, mins=mins, secs=secs)
+            + "\n\n" + t("merged_only", lang), reply_markup=kb)
+        if new_id and new_id != status_id:
+            PENDING[token]["status_id"] = new_id
+            save_pending()
         return
     prune_pending()
     buttons = []
+    tokens = []
     for opt in options:
         token = secrets.token_hex(3)
         PENDING[token] = {"url": url, "fmt": opt["format_id"],
@@ -1424,16 +1592,23 @@ def handle_message(msg):
                           "status_id": status_id, "ts": time.time(),
                           "size": opt["size"]}
         save_pending()
+        tokens.append(token)
         label = f"⬇️ {opt['height']}p — {human_size(opt['size'], lang)}"
-        buttons.append([{"text": label, "callback_data": f"dl:{token}"}])
+        buttons.append([{"text": label, "style": "primary",
+                         "callback_data": f"dl:{token}"}])
     kb = {"inline_keyboard": buttons}
     lines = [t("choose", lang, title=title, mins=mins, secs=secs)]
     if too_big:
         big = "، ".join(f"{o['height']}p ({human_size(o['size'], lang)})"
                          for o in too_big)
         lines += ["", t("too_big", lang, big=big)]
-    if status_id:
-        edit_message(chat_id, status_id, "\n".join(lines), reply_markup=kb)
+    new_id = edit_or_send(chat_id, status_id, "\n".join(lines),
+                          reply_markup=kb)
+    if new_id and new_id != status_id:
+        for token in tokens:
+            if token in PENDING:
+                PENDING[token]["status_id"] = new_id
+        save_pending()
 
 
 def handle_callback(query):
@@ -1448,18 +1623,22 @@ def handle_callback(query):
         if is_member(user_id):
             answer_callback(query["id"])
             register_user(user_id, lang)
-            edit_message(chat_id, query["message"]["message_id"],
-                         t("joined_ok", lang))
+            edit_or_send(chat_id, query["message"]["message_id"],
+                         t("joined_ok", lang), reply_markup=CLEAR_KB)
             # The gate intercepted /start, so install the bottom
             # button now that the user is in.
             send_message(chat_id, t("download_prompt", lang),
                          reply_markup=reply_keyboard(lang))
         else:
             answer_callback(query["id"], t("not_joined", lang))
+            edit_or_send(chat_id, query["message"]["message_id"],
+                         t("not_joined", lang) + "\n\n"
+                         + t("join", lang),
+                         reply_markup=join_keyboard(lang))
         return
     if data == "donate":
         answer_callback(query["id"])
-        edit_message(chat_id, query["message"]["message_id"],
+        edit_or_send(chat_id, query["message"]["message_id"],
                      donate_text(lang),
                      reply_markup=donate_keyboard(lang),
                      parse_mode="HTML")
@@ -1467,7 +1646,7 @@ def handle_callback(query):
     if data == "home":
         cap = human_size(MAX_BYTES, lang).replace("~", "")
         answer_callback(query["id"])
-        edit_message(chat_id, query["message"]["message_id"],
+        edit_or_send(chat_id, query["message"]["message_id"],
                      t("start", lang, cap=cap),
                      reply_markup=start_keyboard(
                          lang, is_admin=user_id in ADMIN_IDS))
@@ -1477,7 +1656,7 @@ def handle_callback(query):
             answer_callback(query["id"], t("not_admin", lang))
             return
         answer_callback(query["id"])
-        edit_message(chat_id, query["message"]["message_id"],
+        edit_or_send(chat_id, query["message"]["message_id"],
                      t("admin_panel", lang),
                      reply_markup=admin_panel_keyboard(lang))
         return
@@ -1485,10 +1664,11 @@ def handle_callback(query):
         if user_id not in ADMIN_IDS:
             answer_callback(query["id"], t("not_admin", lang))
             return
-        BROADCAST_WAIT.add(user_id)
+        BROADCAST_WAIT[user_id] = (
+            chat_id, query["message"]["message_id"])
         answer_callback(query["id"])
-        edit_message(chat_id, query["message"]["message_id"],
-                     t("bc_prompt", lang))
+        edit_or_send(chat_id, query["message"]["message_id"],
+                     t("bc_prompt", lang), reply_markup=CLEAR_KB)
         return
     if data == "admin:channels":
         if user_id not in ADMIN_IDS:
@@ -1496,7 +1676,7 @@ def handle_callback(query):
             return
         answer_callback(query["id"])
         text_out, kb = channels_view(lang)
-        edit_message(chat_id, query["message"]["message_id"],
+        edit_or_send(chat_id, query["message"]["message_id"],
                      text_out, reply_markup=kb)
         return
     if data == "admin:stats":
@@ -1505,7 +1685,7 @@ def handle_callback(query):
             return
         answer_callback(query["id"])
         ids = ", ".join(sorted(USERS, key=int)) or "—"
-        edit_message(chat_id, query["message"]["message_id"],
+        edit_or_send(chat_id, query["message"]["message_id"],
                      t("stats", lang, n=len(USERS), ids=ids),
                      reply_markup={"inline_keyboard": [[
                          {"text": t("back_btn", lang),
@@ -1515,10 +1695,12 @@ def handle_callback(query):
         if user_id not in ADMIN_IDS:
             answer_callback(query["id"], t("not_admin", lang))
             return
-        ADDCH_STATE[user_id] = {"step": "wait_channel", "ch": ""}
+        ADDCH_STATE[user_id] = {
+            "step": "wait_channel", "ch": "",
+            "message_id": query["message"]["message_id"]}
         answer_callback(query["id"])
-        edit_message(chat_id, query["message"]["message_id"],
-                     t("addch_prompt", lang))
+        edit_or_send(chat_id, query["message"]["message_id"],
+                     t("addch_prompt", lang), reply_markup=CLEAR_KB)
         return
     if data.startswith("admin:del:"):
         if user_id not in ADMIN_IDS:
@@ -1530,7 +1712,7 @@ def handle_callback(query):
             save_channels()
             answer_callback(query["id"])
             text_out, kb = channels_view(lang)
-            edit_message(chat_id, query["message"]["message_id"],
+            edit_or_send(chat_id, query["message"]["message_id"],
                          text_out, reply_markup=kb)
         else:
             answer_callback(query["id"], t("ch_not_in_list", lang, ch=ch))
@@ -1541,19 +1723,24 @@ def handle_callback(query):
             return
         if user_id not in BROADCAST_DRAFT:
             answer_callback(query["id"])
-            edit_message(chat_id, query["message"]["message_id"],
-                         t("bc_cancelled", lang))
+            edit_or_send(chat_id, query["message"]["message_id"],
+                         t("bc_cancelled", lang),
+                         reply_markup=CLEAR_KB, allow_caption=True)
             return
         answer_callback(query["id"])
-        edit_message(chat_id, query["message"]["message_id"],
-                     t("bc_sending", lang))
+        edit_or_send(chat_id, query["message"]["message_id"],
+                     t("bc_sending", lang), reply_markup=CLEAR_KB,
+                     allow_caption=True)
         if not any(int(u) != user_id for u in USERS):
-            edit_message(chat_id, query["message"]["message_id"],
-                         t("bc_no_users", lang))
+            BROADCAST_DRAFT.pop(user_id, None)
+            edit_or_send(chat_id, query["message"]["message_id"],
+                         t("bc_no_users", lang),
+                         reply_markup=CLEAR_KB, allow_caption=True)
             return
         ok, fail = do_broadcast(user_id, lang)
-        edit_message(chat_id, query["message"]["message_id"],
-                     t("bc_done", lang, ok=ok, fail=fail))
+        edit_or_send(chat_id, query["message"]["message_id"],
+                     t("bc_done", lang, ok=ok, fail=fail),
+                     reply_markup=CLEAR_KB, allow_caption=True)
         return
     if data == "bc:cancel":
         if user_id not in ADMIN_IDS:
@@ -1561,11 +1748,12 @@ def handle_callback(query):
             return
         BROADCAST_DRAFT.pop(user_id, None)
         answer_callback(query["id"])
-        edit_message(chat_id, query["message"]["message_id"],
-                     t("bc_cancelled", lang))
+        edit_or_send(chat_id, query["message"]["message_id"],
+                     t("bc_cancelled", lang), reply_markup=CLEAR_KB,
+                     allow_caption=True)
         return
     if data == "lang:pick":
-        edit_message(chat_id, query["message"]["message_id"],
+        edit_or_send(chat_id, query["message"]["message_id"],
                      t("lang_pick", lang), reply_markup=lang_keyboard())
         answer_callback(query["id"])
         return
@@ -1577,7 +1765,7 @@ def handle_callback(query):
             lang = code
             cap = human_size(MAX_BYTES, lang).replace("~", "")
             answer_callback(query["id"])
-            edit_message(chat_id, query["message"]["message_id"],
+            edit_or_send(chat_id, query["message"]["message_id"],
                          t("start", lang, cap=cap),
                          reply_markup=start_keyboard(
                              lang, is_admin=user_id in ADMIN_IDS))
@@ -1592,16 +1780,18 @@ def handle_callback(query):
         return
     if not is_member(user_id):
         answer_callback(query["id"], t("join", lang))
-        send_message(chat_id, t("join", lang),
-                     reply_markup=join_keyboard(lang))
+        edit_or_send(chat_id, query["message"]["message_id"],
+                     t("join", lang), reply_markup=join_keyboard(lang))
         return
     register_user(user_id, lang)
     pending = PENDING.pop(data[3:], None)
     if not pending:
-        # A popup (answerCallbackQuery text) vanishes in seconds, so the
-        # expiry notice goes out as a real chat message instead.
+        # A popup (answerCallbackQuery text) vanishes in seconds, so
+        # the expiry notice replaces the quality list in place (and
+        # its dead buttons go with it).
         answer_callback(query["id"])
-        send_message(chat_id, t("expired", lang))
+        edit_or_send(chat_id, query["message"]["message_id"],
+                     t("expired", lang), reply_markup=CLEAR_KB)
         save_pending()
         return
     save_pending()
