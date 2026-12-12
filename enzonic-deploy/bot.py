@@ -138,6 +138,8 @@ STRINGS = {
  "delch_btn": "❌ حذف {ch}",
  "donate_btn": "💝 دونیت",
  "donate_text": "💝 دونیت\n\nاگه ربات به کارت اومد، می‌تونی با ترون یا تون حمایتش کنی — روی آدرس بزن تا کپی بشه:\n\n<b>ترون (TRX / USDT-TRC20):</b>\n<code>{tron}</code>\n\n<b>تون (TON):</b>\n<code>{ton}</code>",
+ "rk_download": "📥 دانلود ویدیو",
+ "download_prompt": "📥 لینک ویدیوی PornHub رو بفرست؛ کیفیت‌ها رو با حجمشون نشونت می‌دم.",
 },
 "en": {
  "start": "👋 Send me a PornHub video link; I'll show you the qualities with their sizes and download the one you pick.\n\n📦 Send limit: {cap}\n⚠️ Some videos (login/age verification required) may not download.",
@@ -210,6 +212,8 @@ STRINGS = {
  "delch_btn": "❌ Remove {ch}",
  "donate_btn": "💝 Donate",
  "donate_text": "💝 Donate\n\nIf this bot is useful to you, you can support it with TRON or TON — tap an address to copy it:\n\n<b>TRON (TRX / USDT-TRC20):</b>\n<code>{tron}</code>\n\n<b>TON:</b>\n<code>{ton}</code>",
+ "rk_download": "📥 Download video",
+ "download_prompt": "📥 Send the PornHub video link and I'll show the qualities with their sizes.",
 },
 "ru": {
  "start": "👋 Пришли мне ссылку на видео PornHub — я покажу качества с размерами, а ты выберешь нужное.\n\n📦 Лимит отправки: {cap}\n⚠️ Некоторые видео (нужен вход/подтверждение возраста) могут не скачиваться.",
@@ -282,6 +286,8 @@ STRINGS = {
  "delch_btn": "❌ Удалить {ch}",
  "donate_btn": "💝 Донат",
  "donate_text": "💝 Донат\n\nЕсли бот тебе полезен, можешь поддержать его через TRON или TON — нажми на адрес, чтобы скопировать:\n\n<b>TRON (TRX / USDT-TRC20):</b>\n<code>{tron}</code>\n\n<b>TON:</b>\n<code>{ton}</code>",
+ "rk_download": "📥 Скачать видео",
+ "download_prompt": "📥 Пришли ссылку на видео PornHub — покажу качества с размерами.",
 },
 "zh": {
  "start": "👋 把 PornHub 视频链接发给我，我会列出清晰度和大小，你选一个我就下载发给你。\n\n📦 发送上限：{cap}\n⚠️ 部分视频（需要登录/年龄验证）可能无法下载。",
@@ -354,6 +360,8 @@ STRINGS = {
  "delch_btn": "❌ 移除 {ch}",
  "donate_btn": "💝 打赏",
  "donate_text": "💝 打赏\n\n如果这个机器人对你有用，可以用 TRON 或 TON 支持它 — 点击地址即可复制：\n\n<b>TRON（TRX / USDT-TRC20）：</b>\n<code>{tron}</code>\n\n<b>TON：</b>\n<code>{ton}</code>",
+ "rk_download": "📥 下载视频",
+ "download_prompt": "📥 把 PornHub 视频链接发给我，我会列出清晰度和大小。",
 },
 }
 
@@ -1087,6 +1095,24 @@ def start_keyboard(lang, is_admin=False):
     return {"inline_keyboard": rows}
 
 
+# Persistent bottom reply keyboard: ONE big full-width button
+# (Mori's choice, 12 Dec 2026). This bot has no panel/mini-app, so
+# the button is the main action — «📥 دانلود ویدیو» — and pressing
+# it prompts for a video link (through the forced-join gate). Sent
+# on /start and refreshed on language change; later messages never
+# remove it.
+def reply_keyboard(lang):
+    return {"keyboard": [[{"text": t("rk_download", lang)}]],
+            "resize_keyboard": True, "is_persistent": True}
+
+
+def is_download_label(text):
+    """True if text is the bottom-button label in any of the 4
+    languages (a stale keyboard after a language switch still works)."""
+    text = (text or "").strip()
+    return any(text == STRINGS[lang]["rk_download"] for lang in LANGS)
+
+
 def donate_keyboard(lang):
     return {"inline_keyboard": [[
         {"text": t("back_btn", lang), "callback_data": "home"}]]}
@@ -1201,6 +1227,16 @@ def handle_message(msg):
     text = msg.get("text") or ""
     if ALLOWED and user_id not in ALLOWED:
         send_message(chat_id, t("private", lang))
+        return
+    if is_download_label(text):
+        # Bottom-button press: prompt for a link, but the forced-join
+        # gate comes first. Checked before the admin broadcast /
+        # add-channel states so a press is never captured as content.
+        if not ensure_joined(chat_id, user_id, lang):
+            return
+        register_user(user_id, lang)
+        send_message(chat_id, t("download_prompt", lang),
+                     reply_markup=reply_keyboard(lang))
         return
     if text.startswith("/donate"):
         if not ensure_joined(chat_id, user_id, lang):
@@ -1328,6 +1364,10 @@ def handle_message(msg):
         send_message(chat_id, t("start", lang, cap=cap),
                      reply_markup=start_keyboard(
                          lang, is_admin=user_id in ADMIN_IDS))
+        # A message carries only one reply_markup, so the persistent
+        # bottom button rides on its own prompt message.
+        send_message(chat_id, t("download_prompt", lang),
+                     reply_markup=reply_keyboard(lang))
         return
     if not ensure_joined(chat_id, user_id, lang):
         return
@@ -1410,6 +1450,10 @@ def handle_callback(query):
             register_user(user_id, lang)
             edit_message(chat_id, query["message"]["message_id"],
                          t("joined_ok", lang))
+            # The gate intercepted /start, so install the bottom
+            # button now that the user is in.
+            send_message(chat_id, t("download_prompt", lang),
+                         reply_markup=reply_keyboard(lang))
         else:
             answer_callback(query["id"], t("not_joined", lang))
         return
@@ -1537,6 +1581,9 @@ def handle_callback(query):
                          t("start", lang, cap=cap),
                          reply_markup=start_keyboard(
                              lang, is_admin=user_id in ADMIN_IDS))
+            # Refresh the bottom button in the new language.
+            send_message(chat_id, t("lang_set", lang),
+                         reply_markup=reply_keyboard(lang))
         else:
             answer_callback(query["id"])
         return
